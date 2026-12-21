@@ -64,7 +64,14 @@ class CEnum:
 class CField:
     type: str
     name: str
-    array_size: Optional[str] = None
+    array_dims: Optional[List[str]] = None  # e.g. ["2", "24"] for "x[2][24]"
+
+
+def array_type(py_type: str, array_dims: List[str]) -> str:
+    """Return the ctypes type for an array of py_type, e.g. "(c_uint16 * 24) * 2" for [2][24]"""
+    for i, dim in enumerate(reversed(array_dims)):
+        py_type = f"{py_type} * {dim}" if i == 0 else f"({py_type}) * {dim}"
+    return py_type
 
 
 @dataclass
@@ -613,31 +620,30 @@ class VideoDevHeaderParser:
             field_name = union_match.group(2)
             return CField(field_type, field_name)
 
-        # Handle array declarations like "char name[32]"
-        array_match = re.match(r"(.+?)\s+(\w+)\[([^\]]+)\]", line)
+        # Handle array declarations like "char name[32]" or "__u16 lines[2][24]"
+        array_match = re.match(r"(.+?)\s+(\w+)((?:\[[^\]]+\])+)$", line)
         if array_match:
             field_type = array_match.group(1).strip()
             field_name = array_match.group(2)
-            array_size = array_match.group(3)
+            array_dims = re.findall(r"\[([^\]]+)\]", array_match.group(3))
 
             # Validate field type is not empty
             if not field_type:
                 return None
 
-            # Evaluate mathematical expressions in array size
-            try:
-                # Simple evaluation for common mathematical expressions
-                # Replace common constants that might not be defined yet
-                array_size_eval = array_size.strip()
-                # Handle simple arithmetic expressions
-                if re.match(r"^[\d\s+\-*/()]+$", array_size_eval):
-                    array_size = str(eval(array_size_eval))
-                # If it contains identifiers, leave it as-is (it might be a constant)
-            except:
-                # If evaluation fails, use the original array size
-                pass
+            # Evaluate mathematical expressions in each array dimension
+            for i, dim in enumerate(array_dims):
+                try:
+                    # Handle simple arithmetic expressions
+                    dim = dim.strip()
+                    if re.match(r"^[\d\s+\-*/()]+$", dim):
+                        array_dims[i] = str(eval(dim))
+                    # If it contains identifiers, leave it as-is (it might be a constant)
+                except:
+                    # If evaluation fails, use the original array dimension
+                    pass
 
-            return CField(field_type, field_name, array_size)
+            return CField(field_type, field_name, array_dims)
 
         # Handle pointer declarations like "struct v4l2_plane *planes" or "void *base" or "struct v4l2_clip __user *next"
         pointer_match = re.match(r"(.+?)\s+\*(\w+)", line)
@@ -1173,8 +1179,8 @@ class VideoDevHeaderParser:
                     for field in inline_union.fields:
                         print(f"DEBUG: generate_python_code inline union field '{field.name}' with type '{field.type}'", file=sys.stderr)
                         py_type = self.convert_type(field.type)
-                        if field.array_size:
-                            py_type = f"{py_type} * {field.array_size}"
+                        if field.array_dims:
+                            py_type = array_type(py_type, field.array_dims)
                         output.append(f"            ('{field.name}', {py_type}),")
                     output.append("        ]")
                     output.append("")
@@ -1196,8 +1202,8 @@ class VideoDevHeaderParser:
                 for field in struct.fields:
                     print(f"DEBUG: generate_python_code calling convert_type for field '{field.name}' with type '{field.type}'", file=sys.stderr)
                     py_type = self.convert_type(field.type)
-                    if field.array_size:
-                        py_type = f"{py_type} * {field.array_size}"
+                    if field.array_dims:
+                        py_type = array_type(py_type, field.array_dims)
                     output.append(f"    ('{field.name}', {py_type}),")
                 output.append("]")
             else:
@@ -1206,8 +1212,8 @@ class VideoDevHeaderParser:
                     output.append("    _fields_ = [")
                     for field in struct.fields:
                         py_type = self.convert_type(field.type)
-                        if field.array_size:
-                            py_type = f"{py_type} * {field.array_size}"
+                        if field.array_dims:
+                            py_type = array_type(py_type, field.array_dims)
                         output.append(f"        ('{field.name}', {py_type}),")
                     output.append("    ]")
                     

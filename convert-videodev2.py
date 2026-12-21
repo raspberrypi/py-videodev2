@@ -81,6 +81,12 @@ class CInlineUnion:
     field_name: str
     fields: List[CField]
     is_union: bool = True
+    nested: List["CInlineUnion"] = None  # unions/structs nested directly inside this one
+    class_name: str = ""  # name of the nested class, when this is itself nested
+
+    def __post_init__(self):
+        if self.nested is None:
+            self.nested = []
 
 
 @dataclass
@@ -548,12 +554,25 @@ class VideoDevHeaderParser:
         i = 0
         brace_count = 0
         union_fields = []
+        nested = []
 
-        for line in lines:
-            clean_line = self.clean_line(line)
+        while i < len(lines):
+            clean_line = self.clean_line(lines[i])
             if not clean_line:
                 i += 1
                 continue
+
+            # A union/struct nested directly inside this one: parse it recursively
+            if i > 0 and brace_count == 1 and re.match(r"(struct|union)\s*{", clean_line):
+                inner, inner_lines = self.parse_inline_union_struct("\n".join(lines[i:]), 0)
+                if inner:
+                    base_name = "_u" if inner.is_union else "_s"
+                    existing_count = sum(1 for n in nested if n.is_union == inner.is_union)
+                    inner.class_name = f"{base_name}{existing_count + 1}" if existing_count else base_name
+                    nested.append(inner)
+                    union_fields.append(CField(inner.class_name, inner.field_name))
+                    i += inner_lines
+                    continue
 
             brace_count += clean_line.count("{") - clean_line.count("}")
 
@@ -585,7 +604,7 @@ class VideoDevHeaderParser:
                         return None, i + 1
 
                 # Return inline union information for nested class generation
-                return CInlineUnion(field_name, union_fields, is_union), i + 1
+                return CInlineUnion(field_name, union_fields, is_union, nested), i + 1
 
             i += 1
 
@@ -965,6 +984,25 @@ class VideoDevHeaderParser:
 
 
 
+    def generate_inline_class(self, output: List[str], inline_union: CInlineUnion, class_name: str, indent: str):
+        """Generate the nested class for an inline union/struct, and any nested inside it"""
+        union_type = "Union" if inline_union.is_union else "Structure"
+        output.append(f"{indent}class {class_name}({union_type}):")
+        for inner in inline_union.nested:
+            self.generate_inline_class(output, inner, inner.class_name, indent + "    ")
+        output.append(f"{indent}    _fields_ = [")
+        for field in inline_union.fields:
+            print(f"DEBUG: generate_python_code inline union field '{field.name}' with type '{field.type}'", file=sys.stderr)
+            py_type = self.convert_type(field.type)
+            if field.array_dims:
+                py_type = array_type(py_type, field.array_dims)
+            output.append(f"{indent}        ('{field.name}', {py_type}),")
+        output.append(f"{indent}    ]")
+        anonymous_fields = [f"'{inner.field_name}'" for inner in inline_union.nested if inner.field_name in ['u', 's']]
+        if anonymous_fields:
+            output.append(f"{indent}    _anonymous_ = ({', '.join(anonymous_fields)},)")
+        output.append("")
+
     def generate_python_code(self) -> str:
         """Generate Python ctypes code"""
         output = []
@@ -1173,17 +1211,7 @@ class VideoDevHeaderParser:
                             "_s" if struct_count == 1 else f"_s{struct_count}"
                         )
 
-                    union_type = "Union" if inline_union.is_union else "Structure"
-                    output.append(f"    class {nested_class_name}({union_type}):")
-                    output.append("        _fields_ = [")
-                    for field in inline_union.fields:
-                        print(f"DEBUG: generate_python_code inline union field '{field.name}' with type '{field.type}'", file=sys.stderr)
-                        py_type = self.convert_type(field.type)
-                        if field.array_dims:
-                            py_type = array_type(py_type, field.array_dims)
-                        output.append(f"            ('{field.name}', {py_type}),")
-                    output.append("        ]")
-                    output.append("")
+                    self.generate_inline_class(output, inline_union, nested_class_name, "    ")
 
             # Check if this struct has self-references
             has_self_reference = False

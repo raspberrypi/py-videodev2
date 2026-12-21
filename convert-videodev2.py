@@ -679,7 +679,7 @@ class VideoDevHeaderParser:
             return CField(field_type + "*", field_name)
 
         # Handle regular field declarations like "int width"
-        regular_match = re.match(r"(.+?)\s+(\w+)", line)
+        regular_match = re.match(r"(.+)\s+(\w+)$", line)
         if regular_match:
             field_type = regular_match.group(1).strip()
             field_name = regular_match.group(2)

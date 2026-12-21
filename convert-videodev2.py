@@ -97,6 +97,7 @@ class CTypedef:
 class VideoDevHeaderParser:
     def __init__(self):
         self.defines: List[CDefine] = []
+        self.video_max_planes = "8"
         self.enums: List[CEnum] = []
         self.structs: List[CStruct] = []
         self.typedefs: List[CTypedef] = []
@@ -134,8 +135,6 @@ class VideoDevHeaderParser:
             "void*": "c_void_p",
             "void": "c_void_p",
             "size_t": "c_size_t",
-            "timeval": "c_longlong",
-            "timespec": "c_longlong",
             "__kernel_timespec": "c_longlong",
             "__kernel_v4l2_timeval": "c_longlong",
             "__le32": "c_uint32",
@@ -294,6 +293,9 @@ class VideoDevHeaderParser:
 
             # Mark problematic constants that cause dependency issues
             is_problematic = name in ['V4L2_PIX_FMT_HM12', 'V4L2_PIX_FMT_SUNXI_TILED_NV12']
+
+            if name == 'VIDEO_MAX_PLANES':
+                self.video_max_planes = value
 
             # Only include V4L2-related defines, VIDIOC defines, and IOCTL-related constants
             if not (name.startswith('V4L2_') or name.startswith('VIDIOC_') or name.startswith('BASE_') or name.startswith('_IOC_')):
@@ -596,7 +598,7 @@ class VideoDevHeaderParser:
             return None
 
         # Handle struct type declarations like "struct v4l2_fract min" or "struct v4l2_clip __user next"
-        struct_match = re.match(r"struct\s+(\w+)(?:\s+__\w+)?\s+(\w+)", line)
+        struct_match = re.match(r"struct\s+(\w+)(?:\s+__\w+)?\s+(\w+)\b(?!\s*\[)", line)
         if struct_match:
             field_type = struct_match.group(
                 1
@@ -605,7 +607,7 @@ class VideoDevHeaderParser:
             return CField(field_type, field_name)
 
         # Handle union type declarations like "union v4l2_fract min" or "union v4l2_something __user field"
-        union_match = re.match(r"union\s+(\w+)(?:\s+__\w+)?\s+(\w+)", line)
+        union_match = re.match(r"union\s+(\w+)(?:\s+__\w+)?\s+(\w+)\b(?!\s*\[)", line)
         if union_match:
             field_type = union_match.group(1)  # Extract the union name without 'union'
             field_name = union_match.group(2)
@@ -1004,7 +1006,7 @@ class VideoDevHeaderParser:
         output.append('    c_int8, c_int16, c_int32, c_int64,')
         output.append('    c_char, c_void_p, c_long, c_ulong, c_char_p, c_size_t, c_int, c_uint, c_longlong')
         output.append(')')
-        output.append('from enum import IntEnum')
+        output.append('IntEnum = c_uint')
         output.append('')
 
         # Helper function for converting c_uint8 arrays to strings
@@ -1062,6 +1064,10 @@ class VideoDevHeaderParser:
         for define in self.defines:
             if not define.is_function and not define.is_problematic:
                 all_exports.append(f"'{define.name}'")
+
+        # Add the array size constants and system structures
+        for name in ["VIDEO_MAX_PLANES", "V4L2_MAX_PLANES", "VIDIOC_MAX_PLANES", "timeval", "timespec"]:
+            all_exports.append(f"'{name}'")
 
         if all_exports:
             output.append('# Explicit exports for star imports')
@@ -1121,6 +1127,21 @@ class VideoDevHeaderParser:
                 for name, value in enum.values:
                     output.append(f"{name} = {enum.name}.{name}")
                 output.append("")
+
+        # System structures that videodev2.h uses but doesn't define
+        output.append("# System structures")
+        output.append("class timeval(Structure):")
+        output.append("    _fields_ = [")
+        output.append("        ('tv_sec', c_long),    # time_t - seconds")
+        output.append("        ('tv_usec', c_long),   # suseconds_t - microseconds")
+        output.append("    ]")
+        output.append("")
+        output.append("class timespec(Structure):")
+        output.append("    _fields_ = [")
+        output.append("        ('tv_sec', c_long),    # time_t - seconds")
+        output.append("        ('tv_nsec', c_long),   # syscall_slong_t - nanoseconds")
+        output.append("    ]")
+        output.append("")
 
         # Structures - define these before constants that reference them
         for struct in self.structs:
@@ -1236,6 +1257,12 @@ class VideoDevHeaderParser:
                 output.append("_IOC_TYPESHIFT = 8")
                 output.append("_IOC_SIZESHIFT = 16")
                 output.append("_IOC_DIRSHIFT = 30")
+                output.append("")
+
+                output.append("# V4L2 Array Size Constants")
+                output.append(f"VIDEO_MAX_PLANES = {self.video_max_planes}")
+                output.append("V4L2_MAX_PLANES = VIDEO_MAX_PLANES")
+                output.append("VIDIOC_MAX_PLANES = VIDEO_MAX_PLANES")
                 output.append("")
 
             if functions:

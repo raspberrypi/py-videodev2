@@ -805,7 +805,7 @@ class VideoDevHeaderParser:
                     self.typedefs.append(typedef)
 
             # Parse enum
-            elif "enum" in line and "{" in line:
+            elif re.match(r"(typedef\s+)?enum\b", line) and "{" in line:
                 remaining_content = "\n".join(lines[i:])
                 enum, lines_processed = self.parse_enum(remaining_content, 0)
                 if enum:

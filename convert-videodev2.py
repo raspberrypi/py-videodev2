@@ -83,6 +83,7 @@ class CInlineUnion:
     is_union: bool = True
     nested: List["CInlineUnion"] = None  # unions/structs nested directly inside this one
     class_name: str = ""  # name of the nested class, when this is itself nested
+    anonymous: bool = False  # True for "union { ... };" with no field name
 
     def __post_init__(self):
         if self.nested is None:
@@ -590,6 +591,7 @@ class VideoDevHeaderParser:
             if brace_count == 0 and i > 0:
                 # Extract field name after closing brace
                 # Pattern: "} field_name;" or anonymous "} __attribute__ ((packed));"
+                anonymous = False
                 field_name_match = re.search(r"}\s*(\w+)\s*;", clean_line)
                 if field_name_match:
                     field_name = field_name_match.group(1)
@@ -599,12 +601,13 @@ class VideoDevHeaderParser:
                     if re.search(r"}\s*(__attribute__\s*\(\s*\([^)]*\)\s*\))?\s*;", clean_line):
                         # Anonymous union/struct - use a default name
                         field_name = "u" if is_union else "s"
+                        anonymous = True
                     else:
                         # Unable to determine field name, skip
                         return None, i + 1
 
                 # Return inline union information for nested class generation
-                return CInlineUnion(field_name, union_fields, is_union, nested), i + 1
+                return CInlineUnion(field_name, union_fields, is_union, nested, anonymous=anonymous), i + 1
 
             i += 1
 
@@ -998,7 +1001,7 @@ class VideoDevHeaderParser:
                 py_type = array_type(py_type, field.array_dims)
             output.append(f"{indent}        ('{field.name}', {py_type}),")
         output.append(f"{indent}    ]")
-        anonymous_fields = [f"'{inner.field_name}'" for inner in inline_union.nested if inner.field_name in ['u', 's']]
+        anonymous_fields = [f"'{inner.field_name}'" for inner in inline_union.nested if inner.anonymous]
         if anonymous_fields:
             output.append(f"{indent}    _anonymous_ = ({', '.join(anonymous_fields)},)")
         output.append("")
@@ -1249,7 +1252,7 @@ class VideoDevHeaderParser:
                     if struct.inline_unions:
                         anonymous_fields = []
                         for inline_union in struct.inline_unions:
-                            if inline_union.field_name in ['u', 's']:  # Anonymous union/struct
+                            if inline_union.anonymous:
                                 anonymous_fields.append(f"'{inline_union.field_name}'")
                         if anonymous_fields:
                             output.append(f"    _anonymous_ = ({', '.join(anonymous_fields)},)")

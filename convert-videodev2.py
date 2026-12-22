@@ -64,7 +64,14 @@ class CEnum:
 class CField:
     type: str
     name: str
-    array_size: Optional[str] = None
+    array_dims: Optional[List[str]] = None  # e.g. ["2", "24"] for "x[2][24]"
+
+
+def array_type(py_type: str, array_dims: List[str]) -> str:
+    """Return the ctypes type for an array of py_type, e.g. "(c_uint16 * 24) * 2" for [2][24]"""
+    for i, dim in enumerate(reversed(array_dims)):
+        py_type = f"{py_type} * {dim}" if i == 0 else f"({py_type}) * {dim}"
+    return py_type
 
 
 @dataclass
@@ -74,6 +81,13 @@ class CInlineUnion:
     field_name: str
     fields: List[CField]
     is_union: bool = True
+    nested: List["CInlineUnion"] = None  # unions/structs nested directly inside this one
+    class_name: str = ""  # name of the nested class, when this is itself nested
+    anonymous: bool = False  # True for "union { ... };" with no field name
+
+    def __post_init__(self):
+        if self.nested is None:
+            self.nested = []
 
 
 @dataclass
@@ -97,6 +111,7 @@ class CTypedef:
 class VideoDevHeaderParser:
     def __init__(self):
         self.defines: List[CDefine] = []
+        self.video_max_planes = "8"
         self.enums: List[CEnum] = []
         self.structs: List[CStruct] = []
         self.typedefs: List[CTypedef] = []
@@ -134,8 +149,6 @@ class VideoDevHeaderParser:
             "void*": "c_void_p",
             "void": "c_void_p",
             "size_t": "c_size_t",
-            "timeval": "c_longlong",
-            "timespec": "c_longlong",
             "__kernel_timespec": "c_longlong",
             "__kernel_v4l2_timeval": "c_longlong",
             "__le32": "c_uint32",
@@ -294,6 +307,9 @@ class VideoDevHeaderParser:
 
             # Mark problematic constants that cause dependency issues
             is_problematic = name in ['V4L2_PIX_FMT_HM12', 'V4L2_PIX_FMT_SUNXI_TILED_NV12']
+
+            if name == 'VIDEO_MAX_PLANES':
+                self.video_max_planes = value
 
             # Only include V4L2-related defines, VIDIOC defines, and IOCTL-related constants
             if not (name.startswith('V4L2_') or name.startswith('VIDIOC_') or name.startswith('BASE_') or name.startswith('_IOC_')):
@@ -539,12 +555,25 @@ class VideoDevHeaderParser:
         i = 0
         brace_count = 0
         union_fields = []
+        nested = []
 
-        for line in lines:
-            clean_line = self.clean_line(line)
+        while i < len(lines):
+            clean_line = self.clean_line(lines[i])
             if not clean_line:
                 i += 1
                 continue
+
+            # A union/struct nested directly inside this one: parse it recursively
+            if i > 0 and brace_count == 1 and re.match(r"(struct|union)\s*{", clean_line):
+                inner, inner_lines = self.parse_inline_union_struct("\n".join(lines[i:]), 0)
+                if inner:
+                    base_name = "_u" if inner.is_union else "_s"
+                    existing_count = sum(1 for n in nested if n.is_union == inner.is_union)
+                    inner.class_name = f"{base_name}{existing_count + 1}" if existing_count else base_name
+                    nested.append(inner)
+                    union_fields.append(CField(inner.class_name, inner.field_name))
+                    i += inner_lines
+                    continue
 
             brace_count += clean_line.count("{") - clean_line.count("}")
 
@@ -562,6 +591,7 @@ class VideoDevHeaderParser:
             if brace_count == 0 and i > 0:
                 # Extract field name after closing brace
                 # Pattern: "} field_name;" or anonymous "} __attribute__ ((packed));"
+                anonymous = False
                 field_name_match = re.search(r"}\s*(\w+)\s*;", clean_line)
                 if field_name_match:
                     field_name = field_name_match.group(1)
@@ -571,12 +601,13 @@ class VideoDevHeaderParser:
                     if re.search(r"}\s*(__attribute__\s*\(\s*\([^)]*\)\s*\))?\s*;", clean_line):
                         # Anonymous union/struct - use a default name
                         field_name = "u" if is_union else "s"
+                        anonymous = True
                     else:
                         # Unable to determine field name, skip
                         return None, i + 1
 
                 # Return inline union information for nested class generation
-                return CInlineUnion(field_name, union_fields, is_union), i + 1
+                return CInlineUnion(field_name, union_fields, is_union, nested, anonymous=anonymous), i + 1
 
             i += 1
 
@@ -596,7 +627,7 @@ class VideoDevHeaderParser:
             return None
 
         # Handle struct type declarations like "struct v4l2_fract min" or "struct v4l2_clip __user next"
-        struct_match = re.match(r"struct\s+(\w+)(?:\s+__\w+)?\s+(\w+)", line)
+        struct_match = re.match(r"struct\s+(\w+)(?:\s+__\w+)?\s+(\w+)\b(?!\s*\[)", line)
         if struct_match:
             field_type = struct_match.group(
                 1
@@ -605,37 +636,36 @@ class VideoDevHeaderParser:
             return CField(field_type, field_name)
 
         # Handle union type declarations like "union v4l2_fract min" or "union v4l2_something __user field"
-        union_match = re.match(r"union\s+(\w+)(?:\s+__\w+)?\s+(\w+)", line)
+        union_match = re.match(r"union\s+(\w+)(?:\s+__\w+)?\s+(\w+)\b(?!\s*\[)", line)
         if union_match:
             field_type = union_match.group(1)  # Extract the union name without 'union'
             field_name = union_match.group(2)
             return CField(field_type, field_name)
 
-        # Handle array declarations like "char name[32]"
-        array_match = re.match(r"(.+?)\s+(\w+)\[([^\]]+)\]", line)
+        # Handle array declarations like "char name[32]" or "__u16 lines[2][24]"
+        array_match = re.match(r"(.+?)\s+(\w+)((?:\[[^\]]+\])+)$", line)
         if array_match:
             field_type = array_match.group(1).strip()
             field_name = array_match.group(2)
-            array_size = array_match.group(3)
+            array_dims = re.findall(r"\[([^\]]+)\]", array_match.group(3))
 
             # Validate field type is not empty
             if not field_type:
                 return None
 
-            # Evaluate mathematical expressions in array size
-            try:
-                # Simple evaluation for common mathematical expressions
-                # Replace common constants that might not be defined yet
-                array_size_eval = array_size.strip()
-                # Handle simple arithmetic expressions
-                if re.match(r"^[\d\s+\-*/()]+$", array_size_eval):
-                    array_size = str(eval(array_size_eval))
-                # If it contains identifiers, leave it as-is (it might be a constant)
-            except:
-                # If evaluation fails, use the original array size
-                pass
+            # Evaluate mathematical expressions in each array dimension
+            for i, dim in enumerate(array_dims):
+                try:
+                    # Handle simple arithmetic expressions
+                    dim = dim.strip()
+                    if re.match(r"^[\d\s+\-*/()]+$", dim):
+                        array_dims[i] = str(eval(dim))
+                    # If it contains identifiers, leave it as-is (it might be a constant)
+                except:
+                    # If evaluation fails, use the original array dimension
+                    pass
 
-            return CField(field_type, field_name, array_size)
+            return CField(field_type, field_name, array_dims)
 
         # Handle pointer declarations like "struct v4l2_plane *planes" or "void *base" or "struct v4l2_clip __user *next"
         pointer_match = re.match(r"(.+?)\s+\*(\w+)", line)
@@ -671,7 +701,7 @@ class VideoDevHeaderParser:
             return CField(field_type + "*", field_name)
 
         # Handle regular field declarations like "int width"
-        regular_match = re.match(r"(.+?)\s+(\w+)", line)
+        regular_match = re.match(r"(.+)\s+(\w+)$", line)
         if regular_match:
             field_type = regular_match.group(1).strip()
             field_name = regular_match.group(2)
@@ -778,7 +808,7 @@ class VideoDevHeaderParser:
                     self.typedefs.append(typedef)
 
             # Parse enum
-            elif "enum" in line and "{" in line:
+            elif re.match(r"(typedef\s+)?enum\b", line) and "{" in line:
                 remaining_content = "\n".join(lines[i:])
                 enum, lines_processed = self.parse_enum(remaining_content, 0)
                 if enum:
@@ -957,6 +987,25 @@ class VideoDevHeaderParser:
 
 
 
+    def generate_inline_class(self, output: List[str], inline_union: CInlineUnion, class_name: str, indent: str):
+        """Generate the nested class for an inline union/struct, and any nested inside it"""
+        union_type = "Union" if inline_union.is_union else "Structure"
+        output.append(f"{indent}class {class_name}({union_type}):")
+        for inner in inline_union.nested:
+            self.generate_inline_class(output, inner, inner.class_name, indent + "    ")
+        output.append(f"{indent}    _fields_ = [")
+        for field in inline_union.fields:
+            print(f"DEBUG: generate_python_code inline union field '{field.name}' with type '{field.type}'", file=sys.stderr)
+            py_type = self.convert_type(field.type)
+            if field.array_dims:
+                py_type = array_type(py_type, field.array_dims)
+            output.append(f"{indent}        ('{field.name}', {py_type}),")
+        output.append(f"{indent}    ]")
+        anonymous_fields = [f"'{inner.field_name}'" for inner in inline_union.nested if inner.anonymous]
+        if anonymous_fields:
+            output.append(f"{indent}    _anonymous_ = ({', '.join(anonymous_fields)},)")
+        output.append("")
+
     def generate_python_code(self) -> str:
         """Generate Python ctypes code"""
         output = []
@@ -1004,7 +1053,7 @@ class VideoDevHeaderParser:
         output.append('    c_int8, c_int16, c_int32, c_int64,')
         output.append('    c_char, c_void_p, c_long, c_ulong, c_char_p, c_size_t, c_int, c_uint, c_longlong')
         output.append(')')
-        output.append('from enum import IntEnum')
+        output.append('IntEnum = c_uint')
         output.append('')
 
         # Helper function for converting c_uint8 arrays to strings
@@ -1062,6 +1111,10 @@ class VideoDevHeaderParser:
         for define in self.defines:
             if not define.is_function and not define.is_problematic:
                 all_exports.append(f"'{define.name}'")
+
+        # Add the array size constants and system structures
+        for name in ["VIDEO_MAX_PLANES", "V4L2_MAX_PLANES", "VIDIOC_MAX_PLANES", "timeval", "timespec"]:
+            all_exports.append(f"'{name}'")
 
         if all_exports:
             output.append('# Explicit exports for star imports')
@@ -1122,6 +1175,21 @@ class VideoDevHeaderParser:
                     output.append(f"{name} = {enum.name}.{name}")
                 output.append("")
 
+        # System structures that videodev2.h uses but doesn't define
+        output.append("# System structures")
+        output.append("class timeval(Structure):")
+        output.append("    _fields_ = [")
+        output.append("        ('tv_sec', c_long),    # time_t - seconds")
+        output.append("        ('tv_usec', c_long),   # suseconds_t - microseconds")
+        output.append("    ]")
+        output.append("")
+        output.append("class timespec(Structure):")
+        output.append("    _fields_ = [")
+        output.append("        ('tv_sec', c_long),    # time_t - seconds")
+        output.append("        ('tv_nsec', c_long),   # syscall_slong_t - nanoseconds")
+        output.append("    ]")
+        output.append("")
+
         # Structures - define these before constants that reference them
         for struct in self.structs:
             if struct.is_union:
@@ -1146,17 +1214,7 @@ class VideoDevHeaderParser:
                             "_s" if struct_count == 1 else f"_s{struct_count}"
                         )
 
-                    union_type = "Union" if inline_union.is_union else "Structure"
-                    output.append(f"    class {nested_class_name}({union_type}):")
-                    output.append("        _fields_ = [")
-                    for field in inline_union.fields:
-                        print(f"DEBUG: generate_python_code inline union field '{field.name}' with type '{field.type}'", file=sys.stderr)
-                        py_type = self.convert_type(field.type)
-                        if field.array_size:
-                            py_type = f"{py_type} * {field.array_size}"
-                        output.append(f"            ('{field.name}', {py_type}),")
-                    output.append("        ]")
-                    output.append("")
+                    self.generate_inline_class(output, inline_union, nested_class_name, "    ")
 
             # Check if this struct has self-references
             has_self_reference = False
@@ -1175,8 +1233,8 @@ class VideoDevHeaderParser:
                 for field in struct.fields:
                     print(f"DEBUG: generate_python_code calling convert_type for field '{field.name}' with type '{field.type}'", file=sys.stderr)
                     py_type = self.convert_type(field.type)
-                    if field.array_size:
-                        py_type = f"{py_type} * {field.array_size}"
+                    if field.array_dims:
+                        py_type = array_type(py_type, field.array_dims)
                     output.append(f"    ('{field.name}', {py_type}),")
                 output.append("]")
             else:
@@ -1185,8 +1243,8 @@ class VideoDevHeaderParser:
                     output.append("    _fields_ = [")
                     for field in struct.fields:
                         py_type = self.convert_type(field.type)
-                        if field.array_size:
-                            py_type = f"{py_type} * {field.array_size}"
+                        if field.array_dims:
+                            py_type = array_type(py_type, field.array_dims)
                         output.append(f"        ('{field.name}', {py_type}),")
                     output.append("    ]")
                     
@@ -1194,7 +1252,7 @@ class VideoDevHeaderParser:
                     if struct.inline_unions:
                         anonymous_fields = []
                         for inline_union in struct.inline_unions:
-                            if inline_union.field_name in ['u', 's']:  # Anonymous union/struct
+                            if inline_union.anonymous:
                                 anonymous_fields.append(f"'{inline_union.field_name}'")
                         if anonymous_fields:
                             output.append(f"    _anonymous_ = ({', '.join(anonymous_fields)},)")
@@ -1236,6 +1294,12 @@ class VideoDevHeaderParser:
                 output.append("_IOC_TYPESHIFT = 8")
                 output.append("_IOC_SIZESHIFT = 16")
                 output.append("_IOC_DIRSHIFT = 30")
+                output.append("")
+
+                output.append("# V4L2 Array Size Constants")
+                output.append(f"VIDEO_MAX_PLANES = {self.video_max_planes}")
+                output.append("V4L2_MAX_PLANES = VIDEO_MAX_PLANES")
+                output.append("VIDIOC_MAX_PLANES = VIDEO_MAX_PLANES")
                 output.append("")
 
             if functions:
